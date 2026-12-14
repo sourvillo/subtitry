@@ -237,45 +237,93 @@ final class Segmenter {
 
 final class Pipeline {
     let whisper = Whisper()
-    let seg = Segmenter()
+    private var seg = Segmenter()
     private let segQ = DispatchQueue(label: "seg")
     private let lock = NSLock()
-    private var finals: [[Float]] = []
+    private var finals: [(UInt64, [Float])] = []
+    private var generation: UInt64 = 0
+    private var isPaused = false
     private var lastPartial = Date.distantPast
     private var file: FileHandle?
     private let fileLock = NSLock()
+    private let recordsDirectory: String
     var onText: ((_ lines: [String], _ partial: String) -> Void)?
     private(set) var lines: [String] = []
-    var paused = false
+    var paused: Bool {
+        lock.lock(); defer { lock.unlock() }; return isPaused
+    }
 
-    init() {
-        // законченная фраза кладётся сразу (не в очередь за «живыми» запросами — так фразы опаздывали)
-        seg.onFinal = { [weak self] s in
-            guard let self else { return }
-            self.lock.lock(); self.finals.append(s); self.lock.unlock()
-        }
+    init(recordsDirectory: String = RECORDS) {
+        self.recordsDirectory = recordsDirectory
+        bindSegmenter(to: 0)
         let t = Thread { [weak self] in self?.worker() }
         t.qualityOfService = .userInitiated
         t.start()
     }
 
-    func closeRecord() {
-        fileLock.lock(); defer { fileLock.unlock() }
-        try? file?.close(); file = nil
-    }
-    func openRecord(_ mode: String) {
-        fileLock.lock(); defer { fileLock.unlock() }
-        try? file?.close(); file = nil
-        try? FileManager.default.createDirectory(atPath: RECORDS, withIntermediateDirectories: true)
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH-mm-ss-SSS"
-        let path = RECORDS + "/\(f.string(from: Date())) (\(mode)).txt"
-        FileManager.default.createFile(atPath: path, contents: nil)
-        file = FileHandle(forWritingAtPath: path)
+    private func bindSegmenter(to source: UInt64) {
+        seg.onFinal = { [weak self] audio in
+            guard let self else { return }
+            self.lock.lock(); defer { self.lock.unlock() }
+            if self.generation == source && !self.isPaused { self.finals.append((source, audio)) }
+        }
     }
 
-    func feed(_ x: [Float]) {
-        if paused { return }
-        segQ.async { self.seg.feed(x) }
+    func active(_ source: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return generation == source && !isPaused
+    }
+
+    // Called on the main thread. Revoke the old token before dropping samples or changing files.
+    func rotate(record mode: String? = nil, pause: Bool = false) -> UInt64 {
+        lock.lock()
+        generation &+= 1
+        let source = generation
+        isPaused = pause
+        finals.removeAll()
+        fileLock.lock()
+        try? file?.close(); file = nil
+        if let mode, !pause {
+            try? FileManager.default.createDirectory(atPath: recordsDirectory, withIntermediateDirectories: true)
+            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH-mm-ss-SSS"
+            let path = recordsDirectory + "/\(f.string(from: Date())) (\(mode)).txt"
+            FileManager.default.createFile(atPath: path, contents: nil)
+            file = FileHandle(forWritingAtPath: path)
+        }
+        fileLock.unlock()
+        lock.unlock()
+        segQ.sync {
+            self.seg = Segmenter()
+            self.bindSegmenter(to: source)
+        }
+        lines = []
+        onText?([], "")
+        return source
+    }
+
+    func feed(_ x: [Float], source: UInt64 = 0) {
+        guard active(source) else { return }
+        segQ.async { if self.active(source) { self.seg.feed(x) } }
+    }
+
+    // The generation and file are checked under the same lock order used by rotate.
+    @discardableResult
+    func acceptFinal(_ text: String, source: UInt64) -> Bool {
+        guard !text.isEmpty else { return false }
+        lock.lock()
+        guard generation == source, !isPaused else { lock.unlock(); return false }
+        fileLock.lock()
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+        file?.write(Data("[\(f.string(from: Date()))] \(text)\n".utf8))
+        fileLock.unlock()
+        lock.unlock()
+        DispatchQueue.main.async {
+            guard self.active(source) else { return }
+            self.lines.append(text)
+            if self.lines.count > 50 { self.lines.removeFirst(self.lines.count - 50) }
+            self.onText?(self.lines, "")
+        }
+        return true
     }
 
     /// Один рабочий поток: сперва законченные фразы, потом — свежий снимок текущей (не чаще раза в 1,2 с).
@@ -284,32 +332,23 @@ final class Pipeline {
             lock.lock()
             let fin = finals.isEmpty ? nil : finals.removeFirst()
             lock.unlock()
-            if let fin {
+            if let (source, fin) = fin {
                 let t0 = Date()
                 let text = whisper.transcribe(fin) ?? ""
                 dbg("финал \(String(format: "%.1f", Double(fin.count) / Double(SR))) с за \(String(format: "%.1f", Date().timeIntervalSince(t0))) с: «\(text)»")
-                if !text.isEmpty {
-                    let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
-                    fileLock.lock()
-                    defer { fileLock.unlock() }
-                    file?.write("[\(f.string(from: Date()))] \(text)\n".data(using: .utf8)!)
-                    DispatchQueue.main.async {
-                        self.lines.append(text)
-                        if self.lines.count > 50 { self.lines.removeFirst(self.lines.count - 50) }
-                        self.onText?(self.lines, "")
-                    }
-                }
+                acceptFinal(text, source: source)
                 continue
             }
-            if !paused, Date().timeIntervalSince(lastPartial) > 1.2,
-               let snap = segQ.sync(execute: { seg.snapshot() }) {
+            lock.lock(); let source = generation; lock.unlock()
+            if active(source), Date().timeIntervalSince(lastPartial) > 1.2,
+               let snap = segQ.sync(execute: { self.active(source) ? self.seg.snapshot() : nil }) {
                 lastPartial = Date()
                 let t0 = Date()
                 let t = whisper.transcribe(snap, timeout: 8) ?? ""
                 dbg("частичное \(String(format: "%.1f", Double(snap.count) / Double(SR))) с за \(String(format: "%.1f", Date().timeIntervalSince(t0))) с")
                 lock.lock(); let stale = !finals.isEmpty; lock.unlock()   // фраза уже кончилась — не мигать устаревшим
                 if !t.isEmpty && !stale {
-                    DispatchQueue.main.async { self.onText?(self.lines, t) }
+                    DispatchQueue.main.async { if self.active(source) { self.onText?(self.lines, t) } }
                 }
                 continue
             }
@@ -350,7 +389,13 @@ final class MicSource {
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0 else { log("микрофон: нет входа"); return false }
         input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [rs] buf, _ in sink(rs.convert(buf)) }
-        do { try engine.start(); return true } catch { log("микрофон не стартовал: \(error)"); return false }
+        do { try engine.start(); return true }
+        catch {
+            input.removeTap(onBus: 0)
+            engine.stop()
+            log("микрофон не стартовал: \(error)")
+            return false
+        }
     }
     func stop() { engine.inputNode.removeTap(onBus: 0); engine.stop() }
 }
@@ -359,37 +404,55 @@ final class SystemSource: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var sink: (([Float]) -> Void)?
     private let q = DispatchQueue(label: "sck")
+    private var stopped = false  // main queue only
+    private var starting = false // main queue only
 
     func start(_ sink: @escaping ([Float]) -> Void, done: @escaping (String?) -> Void) {
         self.sink = sink
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
-            guard let display = content?.displays.first else {
-                done("нет доступа к звуку мака: разреши «Субтитрам» Запись экрана и звука в Настройках → Конфиденциальность, потом перезапусти")
-                log("SCK: \(String(describing: error))")
-                return
+            DispatchQueue.main.async {
+                guard !self.stopped else { return }
+                guard let display = content?.displays.first else {
+                    done("нет доступа к звуку мака: разреши «Субтитрам» Запись экрана и звука в Настройках → Конфиденциальность, потом перезапусти")
+                    log("SCK: \(String(describing: error))")
+                    return
+                }
+                let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+                let cfg = SCStreamConfiguration()
+                cfg.capturesAudio = true
+                cfg.sampleRate = SR
+                cfg.channelCount = 1
+                cfg.excludesCurrentProcessAudio = true
+                cfg.width = 64; cfg.height = 36                       // картинка не нужна — минимальная
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+                cfg.queueDepth = 3
+                let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+                do {
+                    try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.q)
+                    try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.q)
+                } catch { done("SCK: \(error.localizedDescription)"); return }
+                self.stream = s
+                self.starting = true
+                s.startCapture { err in
+                    DispatchQueue.main.async {
+                        self.starting = false
+                        if self.stopped {
+                            if err == nil { s.stopCapture(completionHandler: nil) }
+                            return
+                        }
+                        if let err { self.stream = nil; done("звук мака не пошёл: \(err.localizedDescription)") }
+                        else { done(nil) }
+                    }
+                }
             }
-            let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-            let cfg = SCStreamConfiguration()
-            cfg.capturesAudio = true
-            cfg.sampleRate = SR
-            cfg.channelCount = 1
-            cfg.excludesCurrentProcessAudio = true
-            cfg.width = 64; cfg.height = 36                       // картинка не нужна — минимальная
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-            cfg.queueDepth = 3
-            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
-            do {
-                try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.q)
-                try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.q)
-            } catch { done("SCK: \(error.localizedDescription)"); return }
-            s.startCapture { err in
-                if let err { done("звук мака не пошёл: \(err.localizedDescription)") } else { done(nil) }
-            }
-            self.stream = s
         }
     }
 
-    func stop() { stream?.stopCapture(completionHandler: nil); stream = nil }
+    func stop() {
+        stopped = true
+        if !starting { stream?.stopCapture(completionHandler: nil) }
+        stream = nil
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, let sink, let fd = CMSampleBufferGetFormatDescription(sb),
@@ -523,22 +586,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func applicationWillTerminate(_ n: Notification) { stopSource(); pipe.whisper.stop() }
+    func applicationWillTerminate(_ n: Notification) { _ = pipe.rotate(pause: true); stopSource(); pipe.whisper.stop() }
 
     private var recording = false
     @objc func toggleRecording() {
         recording.toggle()
-        if recording { pipe.openRecord(mode.rawValue) } else { pipe.closeRecord() }
+        if !pipe.paused { startSource() }
     }
 
     func startSource() {
+        let source = pipe.rotate(record: recording ? mode.rawValue : nil)
         stopSource()
-        if recording { pipe.openRecord(mode.rawValue) }
-        let sink: ([Float]) -> Void = { [weak self] x in self?.pipe.feed(x) }
+        let sink: ([Float]) -> Void = { [weak self] x in self?.pipe.feed(x, source: source) }
         switch mode {
         case .near:
             AVCaptureDevice.requestAccess(for: .audio) { granted in
                 DispatchQueue.main.async {
+                    guard self.pipe.active(source) else { return }
                     guard granted else { self.panel.status = "Нет доступа к микрофону: Настройки → Конфиденциальность → Микрофон → Субтитры"; return }
                     let m = MicSource()
                     if m.start(sink) { self.mic = m; self.panel.status = "Рядом: слушаю микрофон…" } else { self.panel.status = "Микрофон не запустился" }
@@ -548,7 +612,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let s = SystemSource()
             sys = s
             s.start(sink) { err in
-                DispatchQueue.main.async { self.panel.status = err ?? "Звонок: слушаю звук мака…" }
+                DispatchQueue.main.async {
+                    guard self.pipe.active(source) else { return }
+                    self.panel.status = err ?? "Звонок: слушаю звук мака…"
+                }
             }
         }
     }
@@ -577,9 +644,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Выйти", #selector(quit), key: "q")
     }
 
-    @objc func setCall() { mode = .call; UserDefaults.standard.set(mode.rawValue, forKey: "mode"); startSource() }
-    @objc func setNear() { mode = .near; UserDefaults.standard.set(mode.rawValue, forKey: "mode"); startSource() }
-    @objc func togglePause() { pipe.paused.toggle(); panel.status = pipe.paused ? "Пауза" : "Слушаю…" }
+    @objc func setCall() { mode = .call; UserDefaults.standard.set(mode.rawValue, forKey: "mode"); if !pipe.paused { startSource() } }
+    @objc func setNear() { mode = .near; UserDefaults.standard.set(mode.rawValue, forKey: "mode"); if !pipe.paused { startSource() } }
+    @objc func togglePause() {
+        if pipe.paused { startSource() }
+        else { _ = pipe.rotate(pause: true); stopSource(); panel.status = "Пауза" }
+    }
     @objc func toggleWindow() { if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() } }
     @objc func bigger() { panel.fontSize = min(64, panel.fontSize + 4) }
     @objc func smaller() { panel.fontSize = max(16, panel.fontSize - 4) }
@@ -647,9 +717,45 @@ func selftest(_ path: String, show: Bool) {
     }
 }
 
+// Deterministic regression: no audio device or recognizer is started.
+func testSourceIsolation() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let p = Pipeline(recordsDirectory: root.path)
+    let call = p.rotate(record: "call")
+    let latePermission = { p.active(call) }
+    precondition(latePermission())
+    precondition(p.acceptFinal("first source", source: call))
+    let near = p.rotate(record: "near")
+    precondition(!latePermission())
+    p.feed([0.2], source: call)
+    precondition(!p.acceptFinal("stale source", source: call))
+    precondition(p.acceptFinal("second source", source: near))
+    let paused = p.rotate(pause: true)
+    precondition(!p.active(near) && !p.active(paused))
+    precondition(!p.acceptFinal("after pause", source: near))
+    var files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+    let callFile = files.first { $0.lastPathComponent.hasSuffix("(call).txt") }!
+    let nearFile = files.first { $0.lastPathComponent.hasSuffix("(near).txt") }!
+    let first = try String(contentsOf: callFile, encoding: .utf8)
+    let second = try String(contentsOf: nearFile, encoding: .utf8)
+    precondition(first.contains("first source") && !first.contains("second source"))
+    precondition(second.contains("second source") && !second.contains("stale") && !second.contains("after pause"))
+    let resumed = p.rotate()
+    precondition(p.acceptFinal("recording disabled", source: resumed))
+    files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+    precondition(files.count == 2)
+    print("Source isolation: stale callbacks, transcript routing, pause and opt-out passed")
+}
+
 // MARK: - запуск
 
 let args = CommandLine.arguments
+if args.contains("--test-source-isolation") {
+    do { try testSourceIsolation(); exit(0) }
+    catch { fputs("\(error)\n", stderr); exit(1) }
+}
 let app = NSApplication.shared
 if args.contains("--uitest") {      // собрать меню и окно, ничего не показывая и не слушая
     app.setActivationPolicy(.prohibited)

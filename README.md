@@ -17,9 +17,12 @@ For alternate locations, launch the executable directly with `SUBTITRY_MODEL` an
 
 Captured audio is sent to the local recognizer only. No audio is saved by Subtitry. Text export is off on every launch; enable **Сохранять текст разговора** in the menu to save transcripts deliberately. Logs and opted-in transcripts live in `~/Library/Application Support/Subtitry`; review them before sharing. The public build does not include the private room microphone integration.
 
+Pause stops audio capture. Switching source or toggling transcript saving clears pending recognition and starts a new session.
+
 ## Smoke test
 
 ```sh
+dist/Subtitry.app/Contents/MacOS/Subtitry --test-source-isolation
 dist/Subtitry.app/Contents/MacOS/Subtitry --uitest
 dist/Subtitry.app/Contents/MacOS/Subtitry --selftest /path/to/your-test.wav
 ```
