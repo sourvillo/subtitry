@@ -1,0 +1,10 @@
+/dist/
+/S.iconset/
+/icongen
+/icon.png
+/Subtitry
+/Subtitry.icns
+*.log
+*.wav
+*.bin
+.DS_Store
